@@ -1,0 +1,180 @@
+-- FlyLocalScript.lua
+-- Put this as a LocalScript in StarterPlayer > StarterPlayerScripts
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+
+local LOCAL_PLAYER = Players.LocalPlayer
+local character = LOCAL_PLAYER.Character or LOCAL_PLAYER.CharacterAdded:Wait()
+local humanoid = character:WaitForChild("Humanoid")
+local hrp = character:WaitForChild("HumanoidRootPart")
+
+-- CONFIG
+local TOGGLE_KEY = Enum.KeyCode.F
+local ASCEND_KEY = Enum.KeyCode.Space
+local DESCEND_KEY = Enum.KeyCode.LeftShift -- hold to descend
+local BOOST_KEY = Enum.KeyCode.LeftControl -- hold for boost (alternatively LeftControl)
+local BASE_SPEED = 60         -- base flying speed
+local BOOST_MULT = 2.0        -- multiplier when boosting
+local ACCELERATION = 12      -- how quickly velocity reaches target
+local ANIMATION_ID = "rbxassetid://ANIMATION_ID" -- <-- replace with your flying animation id
+
+-- internal state
+local flying = false
+local inputVec = Vector3.new(0,0,0)
+local vertical = 0
+local currentVelocity = Vector3.new(0,0,0)
+
+-- create force objects (client-side)
+local bodyVel = Instance.new("BodyVelocity")
+bodyVel.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+bodyVel.P = 1250
+bodyVel.Velocity = Vector3.new(0,0,0)
+bodyVel.Name = "FlyBodyVelocity"
+
+local bodyGyro = Instance.new("BodyGyro")
+bodyGyro.MaxTorque = Vector3.new(1e5, 1e5, 1e5)
+bodyGyro.P = 3000
+bodyGyro.CFrame = hrp.CFrame
+bodyGyro.Name = "FlyBodyGyro"
+
+-- animation setup
+local animator = humanoid:FindFirstChildOfClass("Animator")
+if not animator then
+    animator = Instance.new("Animator")
+    animator.Parent = humanoid
+end
+
+local flyAnim = Instance.new("Animation")
+flyAnim.AnimationId = ANIMATION_ID
+local flyTrack
+
+-- helper: start flying (attach forces, play anim)
+local function startFly()
+    if flying then return end
+    flying = true
+
+    -- attach forces
+    bodyVel.Parent = hrp
+    bodyGyro.Parent = hrp
+
+    -- make sure physics doesn't fight us (but avoid changing server-validated states)
+    humanoid.PlatformStand = true
+
+    -- load and play animation (only if valid id provided)
+    if ANIMATION_ID:match("%d") and ANIMATION_ID ~= "rbxassetid://ANIMATION_ID" then
+        flyTrack = animator:LoadAnimation(flyAnim)
+        flyTrack.Priority = Enum.AnimationPriority.Action
+        flyTrack:Play()
+    end
+end
+
+-- helper: stop flying (cleanup)
+local function stopFly()
+    if not flying then return end
+    flying = false
+
+    if bodyVel.Parent then bodyVel.Parent = nil end
+    if bodyGyro.Parent then bodyGyro.Parent = nil end
+
+    humanoid.PlatformStand = false
+
+    if flyTrack then
+        flyTrack:Stop()
+        flyTrack:Destroy()
+        flyTrack = nil
+    end
+
+    -- reset velocity to avoid sudden drop
+    hrp.Velocity = Vector3.new(0, hrp.Velocity.Y, 0)
+end
+
+-- input handling
+local keysDown = {}
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    if input.UserInputType == Enum.UserInputType.Keyboard then
+        keysDown[input.KeyCode] = true
+
+        if input.KeyCode == TOGGLE_KEY then
+            if flying then
+                stopFly()
+            else
+                startFly()
+            end
+        end
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Keyboard then
+        keysDown[input.KeyCode] = nil
+    end
+end)
+
+-- compute movement vector every frame
+RunService.RenderStepped:Connect(function(dt)
+    if not flying then return end
+    if not hrp or not humanoid then return end
+
+    -- read inputs
+    local forward = (keysDown[Enum.KeyCode.W] and 1 or 0) - (keysDown[Enum.KeyCode.S] and 1 or 0)
+    local strafe  = (keysDown[Enum.KeyCode.D] and 1 or 0) - (keysDown[Enum.KeyCode.A] and 1 or 0)
+    local ascend  = (keysDown[ASCEND_KEY] and 1 or 0)
+    local descend = (keysDown[DESCEND_KEY] and 1 or 0)
+    local boosting = (keysDown[BOOST_KEY] and 1 or 0)
+
+    -- camera relative movement
+    local cam = workspace.CurrentCamera
+    local camCFrame = cam and cam.CFrame or hrp.CFrame
+    local lookVector = camCFrame.LookVector
+    local rightVector = camCFrame.RightVector
+
+    local moveDir = (lookVector * forward) + (rightVector * strafe)
+    moveDir = Vector3.new(moveDir.X, 0, moveDir.Z)
+    if moveDir.Magnitude > 0 then
+        moveDir = moveDir.Unit
+    end
+
+    -- vertical control
+    local v = 0
+    if ascend == 1 then v = 1 elseif descend == 1 then v = -1 else v = 0 end
+
+    local speed = BASE_SPEED * (boosting == 1 and BOOST_MULT or 1)
+    local targetVel = moveDir * speed + Vector3.new(0, v * speed * 0.8, 0)
+
+    -- smooth interpolation
+    currentVelocity = currentVelocity:Lerp(targetVel, math.clamp(ACCELERATION * dt, 0, 1))
+    bodyVel.Velocity = currentVelocity
+
+    -- face movement direction (if moving)
+    if moveDir.Magnitude > 0.1 then
+        local targetLook = CFrame.new(hrp.Position, hrp.Position + Vector3.new(moveDir.X, 0, moveDir.Z))
+        bodyGyro.CFrame = targetLook
+    else
+        -- keep the player's rotation aligned to camera when hovering still
+        local targetLook = CFrame.new(hrp.Position, hrp.Position + Vector3.new(camCFrame.LookVector.X, 0, camCFrame.LookVector.Z))
+        bodyGyro.CFrame = targetLook
+    end
+end)
+
+-- cleanup on character respawn
+local function onCharacterAdded(char)
+    character = char
+    humanoid = character:WaitForChild("Humanoid")
+    hrp = character:WaitForChild("HumanoidRootPart")
+    -- stop flying if respawned
+    stopFly()
+end
+
+LOCAL_PLAYER.CharacterAdded:Connect(onCharacterAdded)
+
+-- safety: ensure fly stops when player dies
+humanoid.Died:Connect(function()
+    stopFly()
+end)
+
+-- instruction print
+print("[FlyLocalScript] Loaded. Press '"..tostring(TOGGLE_KEY) .. "' to toggle flying.")
